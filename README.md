@@ -133,3 +133,4 @@ Distributed under the MIT License. See `LICENSE` for more information.
 <div align="center">
   Made with ❤️ and 🦀 Rust by [Your Name]
 </div>
+# urBackBuddyAI-v1.2
