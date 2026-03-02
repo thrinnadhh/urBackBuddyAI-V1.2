@@ -3,7 +3,6 @@ import { bridge, AnalyticsSummary } from '../services/bridge';
 
 interface UserProfile {
     name: string;
-    avatar?: string;
     email?: string;
 }
 

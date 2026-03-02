@@ -2,7 +2,7 @@ use tauri::State;
 use crate::state::AppState;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use chrono::{NaiveDateTime, Local, Duration};
+use chrono::{Local, Duration};
 
 // --- DATA STRUCTURES ---
 

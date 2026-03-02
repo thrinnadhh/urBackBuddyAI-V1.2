@@ -7,15 +7,24 @@ mod state;
 
 use state::AppState;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::{TrayIconBuilder, MouseButton, TrayIconEvent},
+    tray::TrayIconBuilder,
     Emitter, Manager, State, WindowEvent,
 };
 use std::collections::HashMap;
 use serde::Serialize;
 use rusqlite::params;
 use tauri_plugin_notification::NotificationExt;
+
+// NOKHWA IMPORTS
+use nokhwa::{
+    pixel_format::RgbFormat,
+    utils::{CameraIndex, RequestedFormat, RequestedFormatType},
+    Camera,
+};
 
 // GLOBAL FLAG: Controls the background thread
 static IS_TRACKING: AtomicBool = AtomicBool::new(false);
@@ -52,14 +61,10 @@ pub struct HourlyPoint {
 
 // --- COMMANDS ---
 
-// NOTE: We stripped out Nokhwa. These camera commands now just toggle the flag
-// or do nothing, assuming the Frontend handles the MediaStream directly.
-// We keep the signatures to avoid breaking the Frontend Bridge calling them.
-
 #[tauri::command]
 fn init_camera(_state: State<AppState>) -> Result<String, String> {
-    // No-op for backend camera. Frontend uses navigator.mediaDevices
-    Ok("Backend Camera Init Skipped (Frontend Mode)".to_string())
+    // Backend Camera Init is now handled in start_tracking or lazily
+    Ok("Backend Camera Ready".to_string())
 }
 
 #[tauri::command]
@@ -83,10 +88,96 @@ fn init_ai(app_handle: tauri::AppHandle, state: State<AppState>) -> Result<Strin
 }
 
 #[tauri::command]
-fn start_tracking(_app_handle: tauri::AppHandle, _state: State<AppState>) -> Result<String, String> {
-    // Just set the flag, no actual backend tracking loop
-    IS_TRACKING.store(true, Ordering::Relaxed);
-    Ok("Tracking Flag Set".to_string())
+fn start_tracking(app_handle: tauri::AppHandle, state: State<AppState>) -> Result<String, String> {
+    // Race condition check: If tracking is already true, return immediately.
+    // The AtomicBool check above is good, but let's double check logic.
+    // Ensure we don't return "Ok" if we are already true.
+    if IS_TRACKING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        println!("⚠️ Tracking request ignored: Already running.");
+        return Ok("Tracking already active".to_string());
+    }
+
+    // CLONE STATE FOR THREAD
+    let pose_engine = state.pose_engine.clone();
+    let app_handle = app_handle.clone();
+
+    thread::spawn(move || {
+        println!("📷 Starting Background Tracking Thread...");
+
+        // 1. Initialize Camera (Nokhwa)
+        // Request 640x480, MJPEG or YUYV
+        let index = CameraIndex::Index(0); 
+        let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
+        
+        // Attempt to create camera
+        let mut camera = match Camera::new(index, requested) {
+            Ok(c) => c,
+            Err(e) => {
+                println!("❌ Failed to open camera: {}", e);
+                IS_TRACKING.store(false, Ordering::Relaxed);
+                return;
+            }
+        };
+
+        if let Err(e) = camera.open_stream() {
+             println!("❌ Failed to open stream: {}", e);
+             IS_TRACKING.store(false, Ordering::Relaxed);
+             return;
+        }
+
+        println!("✅ Camera Stream Started!");
+
+        let mut frame_count = 0;
+
+        // TRACKING LOOP
+        while IS_TRACKING.load(Ordering::Relaxed) {
+            // A. Capture Frame
+            let frame = match camera.frame() {
+                Ok(f) => f,
+                Err(e) => {
+                    println!("⚠️ Frame Capture Error: {}", e);
+                    thread::sleep(Duration::from_millis(100)); // Backoff
+                    continue;
+                }
+            };
+
+            // B. Decode to RGB Vector
+            // Nokhwa returns a buffer. We need raw bytes for the PoseEngine.
+            let width = frame.resolution().width_x;
+            let height = frame.resolution().height_y;
+            let raw_data = frame.buffer().to_vec(); // Copy the data
+
+            // C. Inference (Only every 3rd frame to save CPU ~ 10FPS)
+            // Or use adaptive logic from ARCHITECTURE.md
+            if frame_count % 3 == 0 {
+                match pose_engine.infer(raw_data, width, height) {
+                    Ok(landmarks) => {
+                        // D. Emit to Frontend
+                        // payload: { landmarks: [...] }
+                         
+                        // Convert Rust Landmarks to JSON-serializable structure automatically if derived
+                        // We need to define the event payload structure or just send the vec
+                        
+                        if let Err(e) = app_handle.emit("pose_update", &landmarks) {
+                             println!("❌ Emit Error: {}", e);
+                        }
+                    },
+                    Err(_e) => {
+                        // println!("⚠️ Inference Error: {}", e); 
+                        // Suppress log spam, maybe log only criticals
+                    }
+                }
+            }
+            
+            frame_count += 1;
+            // thread::sleep(Duration::from_millis(10)); // Yield slightly
+        }
+
+        println!("🛑 Tracking Thread Stopped. Releasing Camera...");
+        // Camera is dropped here, stream closed
+    });
+
+    Ok("Tracking Started (Backend)".to_string())
 }
 
 #[tauri::command]
@@ -161,7 +252,7 @@ fn get_analytics_summary(state: State<AppState>) -> Result<AnalyticsSummary, Str
              let s: f64 = row.get(1)?;
              Ok(HourlyPoint { hour: format!("{}:00", h), score: s as i64 })
          }).map_err(|e| e.to_string())?;
-         let mut hourly_breakdown: Vec<HourlyPoint> = hourly_iter.map(|r| r.unwrap()).collect();
+         let hourly_breakdown: Vec<HourlyPoint> = hourly_iter.map(|r| r.unwrap()).collect();
 
          let mut p_stmt = conn.prepare("SELECT current_streak, best_streak FROM user_progress WHERE id = 1").map_err(|e| e.to_string())?;
          let (curr, best) = p_stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap_or((0,0));

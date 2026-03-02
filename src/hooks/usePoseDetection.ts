@@ -1,96 +1,62 @@
 import { useRef, useEffect, useState, useCallback } from 'react';
-import * as poseDetection from '@tensorflow-models/pose-detection';
-import * as tf from '@tensorflow/tfjs-core';
-import '@tensorflow/tfjs-backend-webgl';
-
+import { bridge, Landmark } from '../services/bridge';
 import { calculatePostureMetrics, PostureMetrics } from '../utils/postureMath';
 
+// THIS VERSION IS A "DUMB" LISTENER.
+// IT NO LONGER ACCESSES THE CAMERA DIRECTLY.
+// IT LISTENS FOR EVENTS FROM THE RUST BACKEND.
+
 export const usePoseDetection = () => {
+    // Legacy ref to satisfy UI but it won't have a stream
     const videoRef = useRef<HTMLVideoElement>(null);
-    const detectorRef = useRef<poseDetection.PoseDetector | null>(null);
-    const rafId = useRef<number | null>(null);
-    const streamRef = useRef<MediaStream | null>(null);
-    const lastUpdate = useRef<number>(0);
+    const unlistenRef = useRef<(() => void) | null>(null);
 
     const [isAnalyzing, setIsAnalyzing] = useState(false);
     const [postureState, setPostureState] = useState<PostureMetrics>({
         total: 100, neck: 100, shoulders: 100, spine: 100, isGood: true
     });
 
-    const stopTracking = useCallback(() => {
-        if (rafId.current) {
-            cancelAnimationFrame(rafId.current);
-            rafId.current = null;
-        }
+    // Store landmarks for UI rendering if needed (optional)
+    const [landmarks, setLandmarks] = useState<Landmark[]>([]);
 
-        // CRITICAL: Stop all hardware tracks
-        if (streamRef.current) {
-            streamRef.current.getTracks().forEach(track => {
-                track.stop();
-            });
-            streamRef.current = null;
-        }
-
-        if (videoRef.current) {
-            videoRef.current.srcObject = null;
-        }
+    const stopTracking = useCallback(async () => {
         setIsAnalyzing(false);
+        if (unlistenRef.current) {
+            unlistenRef.current();
+            unlistenRef.current = null;
+        }
+        try {
+            await bridge.stopTracking();
+        } catch (e) {
+            console.error("Failed to stop tracking:", e);
+        }
     }, []);
 
-    const detect = async () => {
-        if (!detectorRef.current || !videoRef.current || videoRef.current.readyState < 2) {
-            rafId.current = requestAnimationFrame(detect);
-            return;
-        }
-
-        try {
-            const poses = await detectorRef.current.estimatePoses(videoRef.current);
-            if (poses && poses.length > 0) {
-                const now = Date.now();
-                // Throttle: 100ms
-                if (now - lastUpdate.current > 100) {
-                    const metrics = calculatePostureMetrics(poses[0].keypoints);
-                    setPostureState(metrics);
-                    lastUpdate.current = now;
-                }
-            }
-        } catch (e) {
-            console.error("Pose Detection Error:", e);
-        }
-
-        rafId.current = requestAnimationFrame(detect);
-    };
-
     const startTracking = async () => {
-        await stopTracking(); // Safety clear
-
-        // Load Model if needed
-        if (!detectorRef.current) {
-            await tf.setBackend('webgl');
-            await tf.ready();
-            detectorRef.current = await poseDetection.createDetector(
-                poseDetection.SupportedModels.MoveNet,
-                { modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING }
-            );
-        }
-
         try {
-            const stream = await navigator.mediaDevices.getUserMedia({
-                video: { width: 640, height: 480, facingMode: 'user' },
-                audio: false
-            });
-            streamRef.current = stream;
+            // 1. Tell Backend to Start
+            console.log("Starting Tracking...");
+            const res = await bridge.startTracking();
+            console.log("Backend Start Response:", res);
+            setIsAnalyzing(true);
 
-            if (videoRef.current) {
-                videoRef.current.srcObject = stream;
-                videoRef.current.onloadeddata = () => {
-                    videoRef.current?.play();
-                    setIsAnalyzing(true);
-                    detect();
-                };
-            }
+            // 2. Listen for 'pose_update' from Rust
+            if (unlistenRef.current) unlistenRef.current();
+
+            console.log("Setting up listener...");
+            unlistenRef.current = await bridge.onPoseUpdate((newLandmarks: Landmark[]) => {
+                console.log("📷 Pose Update Received:", newLandmarks.length, "landmarks");
+                // Determine Posture State locally (Display Logic)
+                // OR receive it from backend. 
+                // For now, calculating in frontend using backend landmarks.
+                const metrics = calculatePostureMetrics(newLandmarks);
+                console.log("📊 Calculated Metrics:", metrics);
+                setPostureState(metrics);
+                setLandmarks(newLandmarks);
+            });
+
         } catch (err) {
-            console.error("Camera Init Error:", err);
+            console.error("Backend Tracking Error:", err);
             setIsAnalyzing(false);
         }
     };
@@ -100,7 +66,6 @@ export const usePoseDetection = () => {
         else startTracking();
     };
 
-    // Cleanup on unmount
     useEffect(() => {
         return () => {
             stopTracking();
@@ -108,9 +73,10 @@ export const usePoseDetection = () => {
     }, [stopTracking]);
 
     return {
-        videoRef,
+        videoRef, // Null/Unused now
         postureState,
         isAnalyzing,
-        toggleAnalysis
+        toggleAnalysis,
+        landmarks // Return this so UI can render the skeleton if it wants
     };
 };
